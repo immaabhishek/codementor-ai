@@ -21,3 +21,9 @@ Thumbs.db
 .env
 __pycache__/
 *.pyc
+# Downloaded benchmark dataset
+backend/data/code_risk_dataset.csv
+# Locally generated ML dataset and audit reports
+backend/data/code_risk_dataset_cleaned.csv
+backend/data/code_risk_dataset_cleaned.tmp
+backend/reports/

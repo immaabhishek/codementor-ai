@@ -1,0 +1,2 @@
+﻿# Optional dependency for downloading CodeXGLUE dataset
+datasets==5.2.0
