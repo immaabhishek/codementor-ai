@@ -27,3 +27,8 @@ backend/data/code_risk_dataset.csv
 backend/data/code_risk_dataset_cleaned.csv
 backend/data/code_risk_dataset_cleaned.tmp
 backend/reports/
+# Generated ML feature matrix
+backend/data/code_risk_features.csv
+backend/data/code_risk_features.tmp
+# Trained ML model artifacts
+backend/ml/artifacts/
