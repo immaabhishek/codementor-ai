@@ -1,3 +1,4 @@
+
 [
   {
     "id": "lang_cpp_001",
@@ -37,7 +38,7 @@
     "pattern_description": "Avoiding coercion bugs and implicit globals in JS scripts.",
     "common_triggers": ["==", "var ", "javascript loop", "array sort"],
     "rule": "Use strict equality `===` instead of `==` to avoid automatic type coercion bugs.",
-    "recommendation": "Provide a explicit compare function `(a, b) => a - b` to `Array.prototype.sort()` to prevent lexicographical sorting on numbers."
+    "recommendation": "Provide an explicit compare function `(a, b) => a - b` to `Array.prototype.sort()` to prevent lexicographical sorting on numbers."
   },
   {
     "id": "lang_java_001",
@@ -48,5 +49,65 @@
     "common_triggers": ["java array", "== string", "java loop", "list size"],
     "rule": "Compare Objects and Strings using `.equals()` rather than `==` which compares memory references.",
     "recommendation": "Prefer `ArrayList` or `List` interfaces over raw arrays when dynamic resizing or utility methods are needed."
-  }
+  },
+  {
+    "id": "lang_c_001",
+    "category": "language",
+    "language": "c",
+    "title": "Unsafe C String Functions",
+    "pattern_description": "Using unsafe string functions that do not verify destination buffer capacity can cause buffer overflows and memory corruption.",
+    "common_triggers": ["gets(", "strcpy(", "strcat(", "sprintf(", "vsprintf("],
+    "rule": "Functions such as gets, strcpy, strcat and sprintf do not reliably enforce destination buffer boundaries.",
+    "recommendation": "Avoid gets entirely. Use fgets with a known buffer size and validate lengths before copying or formatting strings."
+  },
+  {
+    "id": "lang_c_002",
+    "category": "language",
+    "language": "c",
+    "title": "Unbounded String Input with scanf",
+    "pattern_description": "Using scanf with the %s conversion without a field width can write beyond the destination character array.",
+    "common_triggers": ["scanf(\"%s\"", "scanf(\" %s\"", "%s", "unbounded string input"],
+    "rule": "scanf with %s and no field width can overflow the destination buffer when input exceeds its capacity.",
+    "recommendation": "Specify a field width one less than the destination buffer size, or use fgets and validate the input."
+  },
+  {
+    "id": "lang_c_003",
+    "category": "language",
+    "language": "c",
+    "title": "C Buffer Overflow and Array Bounds",
+    "pattern_description": "Writing or reading beyond allocated character arrays or memory buffers can corrupt memory and cause undefined behavior.",
+    "common_triggers": ["buffer overflow", "array out of bounds", "buffer size", "char buffer"],
+    "rule": "C does not automatically check array boundaries. Every buffer read and write must stay within allocated capacity.",
+    "recommendation": "Track buffer sizes, validate indexes and input lengths, and reserve space for the null terminator in strings."
+  },
+  {
+    "id": "lang_c_004",
+    "category": "language",
+    "language": "c",
+    "title": "Safe C String Input with fgets",
+    "pattern_description": "Reading user input into fixed-size character arrays while respecting buffer capacity.",
+    "common_triggers": ["fgets(", "stdin", "char buffer", "input validation"],
+    "rule": "fgets reads at most size minus one characters and adds a terminating null byte when successful.",
+    "recommendation": "Use fgets(buffer, sizeof(buffer), stdin), check its return value, and handle newline or truncated input appropriately."
+  },
+  {
+  "id": "lang_py_002",
+  "category": "language",
+  "language": "python",
+  "title": "Unsafe Dynamic Code Execution with eval and exec",
+  "pattern_description": "Executing untrusted user-controlled input using eval or exec can allow arbitrary code execution.",
+  "common_triggers": ["eval(", "exec(", "user_input", "dynamic code execution"],
+  "rule": "Never pass untrusted user-controlled input directly to eval or exec because it can execute arbitrary Python code.",
+  "recommendation": "Avoid eval and exec for user input. Use ast.literal_eval for safely parsing supported Python literals or implement explicit input validation."
+},
+{
+  "id": "lang_py_003",
+  "category": "language",
+  "language": "python",
+  "title": "Unsafe Shell Command Execution",
+  "pattern_description": "Passing untrusted input into shell commands can cause command injection vulnerabilities.",
+  "common_triggers": ["shell=True", "subprocess", "os.system(", "command injection"],
+  "rule": "Untrusted input passed to shell commands can allow attackers to execute unintended commands.",
+  "recommendation": "Prefer subprocess.run with an argument list and shell=False. Validate inputs and avoid constructing shell commands from user-controlled strings."
+}
 ]

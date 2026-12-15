@@ -26,13 +26,25 @@
     "rule": "Every recursive call path must converge towards a base case that returns without making further self-invocations.",
     "recommendation": "Validate base conditions (`n <= 0`, empty tree node, etc.) at the very top of recursive functions."
   },
-  {
-    "id": "bug_004",
-    "category": "anti_pattern",
-    "title": "Unchecked Null / Pointer / Empty Access",
-    "pattern_description": "Dereferencing pointers or accessing index 0 of empty arrays without checking size first.",
-    "common_triggers": ["[0]", "head.next", "null pointer", "empty check"],
-    "rule": "Calling properties or elements on null/empty data structures causes runtime crashes (NullPointerException, Segmentation Fault).",
-    "recommendation": "Add explicit initial size or null check `if (vec.empty()) return 0;` at start of routine."
-  }
+{
+  "id": "bug_004",
+  "category": "anti_pattern",
+  "title": "Unchecked Null / Pointer / Empty Access",
+  "pattern_description": "Dereferencing null or uninitialized pointers, accessing pointer members without validation, or accessing elements of empty arrays and containers.",
+  "common_triggers": [
+    "null pointer",
+    "nullptr",
+    "NULL",
+    "*ptr",
+    "*pointer",
+    "dereference",
+    "pointer dereference",
+    "head.next",
+    "empty check",
+    "vec.empty()",
+    "index out of range"
+  ],
+  "rule": "Always validate pointers against nullptr before dereferencing them. Check container size before accessing elements to prevent segmentation faults and invalid memory access.",
+  "recommendation": "Check pointers before dereferencing, for example `if (ptr == nullptr) return;`. Check containers with `if (vec.empty()) return;` before accessing their elements."
+}
 ]
