@@ -32,3 +32,6 @@ backend/data/code_risk_features.csv
 backend/data/code_risk_features.tmp
 # Trained ML model artifacts
 backend/ml/artifacts/
+
+# ChromaDB persistent storage
+backend/knowledge_base/chroma_db/

@@ -4,6 +4,12 @@ import os
 import re
 import hashlib
 import numpy as np
+
+try:
+    import chromadb
+except ImportError:
+    chromadb = None
+
 from dotenv import load_dotenv
 from google import genai
 
@@ -11,6 +17,8 @@ load_dotenv()
 
 KNOWLEDGE_BASE_DIR = os.path.join(os.path.dirname(__file__), "knowledge_base")
 CACHE_FILE = os.path.join(KNOWLEDGE_BASE_DIR, "vector_index.json")
+CHROMA_DIR = os.path.join(KNOWLEDGE_BASE_DIR, "chroma_db")
+CHROMA_COLLECTION = "codementor_knowledge"
 
 STOP_WORDS = {
     "int", "void", "char", "float", "double", "long", "short",
@@ -37,6 +45,38 @@ class RAGEngine:
         self.vectors = []
         self.initialized = False
         self.client = None
+
+        self.chroma_client = None
+        self.collection = None
+        self.chroma_available = False
+
+        if chromadb is not None:
+            try:
+                os.makedirs(CHROMA_DIR, exist_ok=True)
+
+                self.chroma_client = chromadb.PersistentClient(
+                    path=CHROMA_DIR
+                )
+
+                self.collection = self.chroma_client.get_or_create_collection(
+                    name=CHROMA_COLLECTION,
+                    metadata={"hnsw:space": "cosine"}
+                )
+
+                self.chroma_available = True
+                print("ChromaDB persistent collection initialized.")
+
+            except Exception as e:
+                print(
+                    "ChromaDB initialization failed. "
+                    "Using existing vector index:",
+                    e
+                )
+        else:
+            print(
+                "ChromaDB package unavailable. "
+                "Using existing vector index."
+            )
 
         api_key = os.getenv("GEMINI_API_KEY")
 
@@ -93,10 +133,102 @@ class RAGEngine:
             documents_json.encode("utf-8")
         ).hexdigest()
 
+    def _get_document_id(self, doc, idx):
+        doc_id = str(doc.get("id", "")).strip()
+
+        if doc_id:
+            return doc_id
+
+        return f"document_{idx}"
+
+    def _sync_chroma_collection(self, fingerprint):
+        if not self.chroma_available or not self.collection:
+            return
+
+        if not self.documents or not self.vectors:
+            return
+
+        expected_ids = [
+            self._get_document_id(doc, idx)
+            for idx, doc in enumerate(self.documents)
+        ]
+
+        if len(expected_ids) != len(set(expected_ids)):
+            raise ValueError("Duplicate document IDs found in knowledge base.")
+
+        existing = self.collection.get(
+            include=["metadatas"]
+        )
+
+        existing_ids = existing.get("ids", [])
+        existing_metadatas = existing.get("metadatas", [])
+
+        existing_metadata_map = {
+            doc_id: metadata or {}
+            for doc_id, metadata in zip(
+                existing_ids,
+                existing_metadatas
+            )
+        }
+
+        expected_id_set = set(expected_ids)
+
+        is_synced = (
+            set(existing_ids) == expected_id_set
+            and all(
+                existing_metadata_map.get(doc_id, {}).get("kb_fingerprint")
+                == fingerprint
+                for doc_id in expected_ids
+            )
+        )
+
+        if is_synced:
+            print("ChromaDB collection is already up to date.")
+            return
+
+        documents = []
+        metadatas = []
+
+        for doc in self.documents:
+            documents.append(
+                self._get_doc_text(doc) or str(doc.get("id", "document"))
+            )
+
+            metadatas.append({
+                "title": str(doc.get("title", "")),
+                "language": str(doc.get("language", "")),
+                "kb_fingerprint": fingerprint
+            })
+
+        self.collection.upsert(
+            ids=expected_ids,
+            embeddings=[
+                [float(value) for value in vector]
+                for vector in self.vectors
+            ],
+            documents=documents,
+            metadatas=metadatas
+        )
+
+        stale_ids = [
+            doc_id
+            for doc_id in existing_ids
+            if doc_id not in expected_id_set
+        ]
+
+        if stale_ids:
+            self.collection.delete(ids=stale_ids)
+
+        print(
+            f"ChromaDB synchronized successfully: "
+            f"{len(expected_ids)} documents."
+        )
+
     def build_or_load_index(self):
         self.load_knowledge_base()
 
         fingerprint = self._get_fingerprint()
+        cache_loaded = False
 
         if os.path.exists(CACHE_FILE):
             try:
@@ -110,43 +242,62 @@ class RAGEngine:
                     and len(cached_vectors) == len(self.documents)
                 ):
                     self.vectors = cached_vectors
-                    self.initialized = True
+                    cache_loaded = True
                     print("Loaded valid RAG vector index from cache.")
-                    return
 
-                print("Knowledge base changed. Rebuilding RAG index.")
+                else:
+                    print("Knowledge base changed. Rebuilding RAG index.")
 
             except Exception as e:
                 print("Cache load failed:", e)
 
-        self.vectors = []
+        if not cache_loaded:
+            self.vectors = []
 
-        if self.client and self.documents:
-            try:
-                embeddings = []
+            if self.client and self.documents:
+                try:
+                    embeddings = []
 
-                for doc in self.documents:
-                    response = self.client.models.embed_content(
-                        model="gemini-embedding-001",
-                        contents=self._get_doc_text(doc)
+                    for doc in self.documents:
+                        response = self.client.models.embed_content(
+                            model="gemini-embedding-001",
+                            contents=self._get_doc_text(doc)
+                        )
+
+                        embeddings.append(
+                            response.embeddings[0].values
+                        )
+
+                    self.vectors = embeddings
+
+                    with open(CACHE_FILE, "w", encoding="utf-8") as f:
+                        json.dump({
+                            "fingerprint": fingerprint,
+                            "documents": self.documents,
+                            "vectors": self.vectors
+                        }, f)
+
+                    print("Successfully generated RAG embeddings.")
+
+                except Exception as e:
+                    self.vectors = []
+                    print(
+                        "Embedding generation failed. "
+                        "Using lexical search:",
+                        e
                     )
 
-                    embeddings.append(response.embeddings[0].values)
-
-                self.vectors = embeddings
-
-                with open(CACHE_FILE, "w", encoding="utf-8") as f:
-                    json.dump({
-                        "fingerprint": fingerprint,
-                        "documents": self.documents,
-                        "vectors": self.vectors
-                    }, f)
-
-                print("Successfully generated RAG embeddings.")
+        if self.vectors and self.chroma_available:
+            try:
+                self._sync_chroma_collection(fingerprint)
 
             except Exception as e:
-                self.vectors = []
-                print("Embedding generation failed. Using lexical search:", e)
+                self.chroma_available = False
+                print(
+                    "ChromaDB synchronization failed. "
+                    "Using NumPy vector search:",
+                    e
+                )
 
         self.initialized = True
 
@@ -297,6 +448,79 @@ class RAGEngine:
 
         return score
 
+    def _get_semantic_scores(self, clean_query, candidates):
+        if not self.client or not self.vectors:
+            return {}
+
+        try:
+            response = self.client.models.embed_content(
+                model="gemini-embedding-001",
+                contents=clean_query[:1000]
+            )
+
+            query_vector = [
+                float(value)
+                for value in response.embeddings[0].values
+            ]
+
+            if (
+                self.chroma_available
+                and self.collection
+                and self.collection.count() > 0
+            ):
+                try:
+                    chroma_results = self.collection.query(
+                        query_embeddings=[query_vector],
+                        n_results=self.collection.count(),
+                        include=["distances"]
+                    )
+
+                    result_ids = chroma_results.get("ids", [[]])[0]
+                    distances = chroma_results.get("distances", [[]])[0]
+
+                    index_by_id = {
+                        self._get_document_id(doc, idx): idx
+                        for idx, doc in enumerate(self.documents)
+                    }
+
+                    semantic_scores = {}
+
+                    for doc_id, distance in zip(result_ids, distances):
+                        idx = index_by_id.get(doc_id)
+
+                        if idx is not None:
+                            semantic_scores[idx] = max(
+                                0.0,
+                                1.0 - float(distance)
+                            )
+
+                    if semantic_scores:
+                        return semantic_scores
+
+                except Exception as e:
+                    print(
+                        "ChromaDB query failed. "
+                        "Using NumPy similarity:",
+                        e
+                    )
+
+            query_array = np.array(query_vector)
+            semantic_scores = {}
+
+            for idx, _ in candidates:
+                document_vector = np.array(self.vectors[idx])
+
+                semantic_scores[idx] = max(
+                    0.0,
+                    cosine_similarity(query_array, document_vector)
+                )
+
+            return semantic_scores
+
+        except Exception as e:
+            print("Vector query failed. Using lexical search:", e)
+            return {}
+
     def query_rag(self, query_code: str, language: str = "", top_k: int = 3):
         if not self.initialized:
             self.build_or_load_index()
@@ -334,29 +558,10 @@ class RAGEngine:
         if not candidates:
             return []
 
-        semantic_scores = {}
-
-        if self.client and self.vectors:
-            try:
-                response = self.client.models.embed_content(
-                    model="gemini-embedding-001",
-                    contents=clean_query[:1000]
-                )
-
-                query_vector = np.array(
-                    response.embeddings[0].values
-                )
-
-                for idx, _ in candidates:
-                    document_vector = np.array(self.vectors[idx])
-
-                    semantic_scores[idx] = max(
-                        0.0,
-                        cosine_similarity(query_vector, document_vector)
-                    )
-
-            except Exception as e:
-                print("Vector query failed. Using lexical search:", e)
+        semantic_scores = self._get_semantic_scores(
+            clean_query,
+            candidates
+        )
 
         ranked_results = []
 
