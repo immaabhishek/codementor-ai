@@ -35,3 +35,12 @@ backend/ml/artifacts/
 
 # ChromaDB persistent storage
 backend/knowledge_base/chroma_db/
+
+# Generated files
+backend/logs/
+*.log
+*.bak
+*.backup
+.coverage
+**/.coverage
+.pytest_cache/

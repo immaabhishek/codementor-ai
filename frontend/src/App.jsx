@@ -1,5 +1,5 @@
+
 import { useEffect, useState } from "react";
-import axios from "axios";
 import "./App.css";
 
 function App() {
@@ -22,12 +22,18 @@ function App() {
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(false);
   const [history, setHistory] = useState([]);
+  const [streamError, setStreamError] = useState("");
 
   useEffect(() => {
     const savedHistory = localStorage.getItem("codementor-history");
 
     if (savedHistory) {
-      setHistory(JSON.parse(savedHistory));
+      try {
+        const parsedHistory = JSON.parse(savedHistory);
+        setHistory(Array.isArray(parsedHistory) ? parsedHistory : []);
+      } catch {
+        localStorage.removeItem("codementor-history");
+      }
     }
   }, []);
 
@@ -41,48 +47,299 @@ function App() {
     return "risk-low";
   };
 
+  const getSecurityConfidence = () => {
+    if (
+      result?.security_vulnerability?.supported &&
+      result.security_vulnerability.status === "completed"
+    ) {
+      return `${result.security_vulnerability.confidence}%`;
+    }
+
+    return "N/A";
+  };
+
+  const getSecurityPrediction = () => {
+    if (
+      result?.security_vulnerability?.supported &&
+      result.security_vulnerability.status === "completed"
+    ) {
+      return result.security_vulnerability.prediction;
+    }
+
+    return "Not Available";
+  };
+
   const analyzeCode = async () => {
     if (code.trim() === "") {
       alert("Please paste some code first");
       return;
     }
 
+    if (loading) return;
+
+    let reviewText = "";
+    let analysisReceived = false;
+    let reviewTerminalReceived = false;
+    let streamDoneReceived = false;
+    let reader = null;
+
     try {
       setLoading(true);
       setResult(null);
+      setStreamError("");
 
-      const response = await axios.post("http://127.0.0.1:8000/api/analyze", {
-        code,
-        language,
-      });
+      const response = await fetch(
+        "http://127.0.0.1:8000/api/analyze/stream",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            code,
+            language,
+          }),
+        }
+      );
 
-      const analysisData = response.data.analysis;
-      setResult(analysisData);
+      if (!response.ok) {
+        let errorMessage = "Analysis request failed.";
 
-      const newHistoryItem = {
-        language: language,
-        risk: analysisData.ml_bug_risk.risk_level,
-        complexity: analysisData.time_complexity.complexity,
-        lines: analysisData.features.non_empty_lines,
+        try {
+          const errorData = await response.json();
+          errorMessage = errorData.detail || errorMessage;
+        } catch {
+          errorMessage = `Server returned status ${response.status}.`;
+        }
+
+        throw new Error(errorMessage);
+      }
+
+      if (!response.body) {
+        throw new Error("Streaming response is not supported by this browser.");
+      }
+
+      reader = response.body.getReader();
+
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      const processEvent = (block) => {
+        const dataLines = block
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith("data: "))
+          .map((line) => line.slice(6));
+
+        if (dataLines.length === 0) return;
+
+        let event;
+
+        try {
+          event = JSON.parse(dataLines.join("\n"));
+        } catch {
+          throw new Error("The server returned an invalid streaming event.");
+        }
+
+        if (event.type === "analysis") {
+          const analysisData = event.analysis;
+
+          if (!analysisData) {
+            throw new Error("The server returned an empty analysis result.");
+          }
+
+          analysisReceived = true;
+
+          const normalizedAnalysis = {
+            ...analysisData,
+            llm_review: {
+              enabled: true,
+              review: "",
+              model_used: null,
+              ...analysisData.llm_review,
+            },
+          };
+
+          setResult(normalizedAnalysis);
+
+          const newHistoryItem = {
+            language,
+            risk: normalizedAnalysis.ml_bug_risk.risk_level,
+            complexity: normalizedAnalysis.time_complexity.complexity,
+            lines: normalizedAnalysis.features.non_empty_lines,
+          };
+
+          setHistory((prev) => [newHistoryItem, ...prev].slice(0, 5));
+        }
+
+        if (event.type === "token") {
+          if (!analysisReceived) {
+            throw new Error("Received review text before the analysis result.");
+          }
+
+          reviewText += event.text || "";
+
+          setResult((prev) => {
+            if (!prev) return prev;
+
+            return {
+              ...prev,
+              llm_review: {
+                ...prev.llm_review,
+                enabled: true,
+                review: reviewText,
+              },
+            };
+          });
+        }
+
+        if (event.type === "review_complete") {
+          if (!analysisReceived) {
+            throw new Error("Review completed without an analysis result.");
+          }
+
+          reviewTerminalReceived = true;
+
+          setResult((prev) => {
+            if (!prev) return prev;
+
+            return {
+              ...prev,
+              llm_review: {
+                ...prev.llm_review,
+                enabled: true,
+                review: reviewText,
+                model_used: event.model_used || null,
+                message: "",
+              },
+            };
+          });
+        }
+
+        if (event.type === "review_error") {
+          reviewTerminalReceived = true;
+
+          const message =
+            event.message || "Gemini review could not be generated.";
+
+          setResult((prev) => {
+            if (!prev) return prev;
+
+            return {
+              ...prev,
+              llm_review: {
+                ...prev.llm_review,
+                enabled: false,
+                review: reviewText,
+                message,
+              },
+            };
+          });
+        }
+
+        if (event.type === "done") {
+          if (!analysisReceived) {
+            throw new Error("The stream ended without an analysis result.");
+          }
+
+          if (!reviewTerminalReceived) {
+            throw new Error("The stream ended before the AI review completed.");
+          }
+
+          streamDoneReceived = true;
+        }
       };
 
-      setHistory((prev) => [newHistoryItem, ...prev].slice(0, 5));
+      while (!streamDoneReceived) {
+        const { value, done } = await reader.read();
+
+        if (done) {
+          break;
+        }
+
+        buffer += decoder.decode(value, { stream: true });
+
+        const blocks = buffer.split(/\r?\n\r?\n/);
+        buffer = blocks.pop() || "";
+
+        for (const block of blocks) {
+          processEvent(block);
+
+          if (streamDoneReceived) break;
+        }
+      }
+
+      buffer += decoder.decode();
+
+      if (buffer.trim()) {
+        processEvent(buffer);
+      }
+
+      if (!analysisReceived) {
+        throw new Error("The server did not return an analysis result.");
+      }
+
+      if (!streamDoneReceived) {
+        throw new Error("The connection closed before the stream completed.");
+      }
     } catch (error) {
-      console.log(error);
-      alert("Something went wrong. Make sure backend is running.");
+      console.error("Analysis error:", error);
+
+      const errorMessage = error.message || "Something went wrong.";
+
+      setStreamError(errorMessage);
+
+      if (analysisReceived) {
+        setResult((prev) => {
+          if (!prev) return prev;
+
+          return {
+            ...prev,
+            llm_review: {
+              ...prev.llm_review,
+              enabled: false,
+              review: reviewText,
+              message: `Review interrupted: ${errorMessage}`,
+            },
+          };
+        });
+      } else {
+        alert(
+          "Something went wrong. Make sure the backend is running and try again."
+        );
+      }
     } finally {
+      if (reader) {
+        if (!streamDoneReceived) {
+          try {
+            await reader.cancel();
+          } catch {
+          }
+        }
+
+        try {
+          reader.releaseLock();
+        } catch {
+        }
+      }
+
       setLoading(false);
     }
   };
 
   const clearAll = () => {
+    if (loading) return;
+
     setCode("");
     setResult(null);
+    setStreamError("");
   };
 
   const loadSampleCode = () => {
+    if (loading) return;
+
     setCode(sampleCode);
     setResult(null);
+    setStreamError("");
   };
 
   const clearHistory = () => {
@@ -103,9 +360,10 @@ CodeMentor AI - Code Review Report
 Language: ${language}
 
 Risk Level: ${result.ml_bug_risk.risk_level}
-ML Confidence: ${result.ml_bug_risk.confidence}%
-ML Model Prediction: ${result.ml_bug_risk.ml_model_prediction}
-Rule Score: ${result.ml_bug_risk.rule_score}
+Assessment Type: ${result.ml_bug_risk.assessment_type || "Not Available"}
+Security Model Confidence: ${getSecurityConfidence()}
+Security Model Prediction: ${getSecurityPrediction()}
+Rule Score: ${result.ml_bug_risk.risk_score ?? "Not Available"}
 
 Time Complexity: ${result.time_complexity.complexity}
 Reason: ${result.time_complexity.reason}
@@ -144,9 +402,9 @@ ${
 AI Code Review:
 ---------------
 ${
-  result.llm_review.enabled
-    ? result.llm_review.review
-    : result.llm_review.message
+  result.llm_review.review ||
+  result.llm_review.message ||
+  "Review not available."
 }
 
 Submitted Code:
@@ -188,6 +446,7 @@ ${code}
 
             <select
               value={language}
+              disabled={loading}
               onChange={(e) => setLanguage(e.target.value)}
             >
               <option value="cpp">C++</option>
@@ -200,6 +459,7 @@ ${code}
           <textarea
             placeholder="Paste your code here..."
             value={code}
+            disabled={loading}
             onChange={(e) => setCode(e.target.value)}
           ></textarea>
 
@@ -212,11 +472,19 @@ ${code}
               {loading ? "Analyzing..." : "Analyze Code"}
             </button>
 
-            <button className="secondary-btn" onClick={loadSampleCode}>
+            <button
+              className="secondary-btn"
+              onClick={loadSampleCode}
+              disabled={loading}
+            >
               Sample Code
             </button>
 
-            <button className="danger-btn" onClick={clearAll}>
+            <button
+              className="danger-btn"
+              onClick={clearAll}
+              disabled={loading}
+            >
               Clear
             </button>
           </div>
@@ -256,10 +524,16 @@ ${code}
             </div>
           )}
 
-          {loading && (
+          {loading && !result && (
             <div className="loading-box">
               <div className="spinner"></div>
-              <p>Running ML risk prediction and Gemini code review...</p>
+              <p>Running ML risk prediction and retrieving knowledge...</p>
+            </div>
+          )}
+
+          {streamError && (
+            <div className="section">
+              <p>{streamError}</p>
             </div>
           )}
 
@@ -280,8 +554,8 @@ ${code}
                 </div>
 
                 <div className="card">
-                  <h3>ML Confidence</h3>
-                  <p>{result.ml_bug_risk.confidence}%</p>
+                  <h3>Security Model Confidence</h3>
+                  <p>{getSecurityConfidence()}</p>
                 </div>
 
                 <div className="card">
@@ -291,7 +565,7 @@ ${code}
 
                 <div className="card">
                   <h3>Rule Score</h3>
-                  <p>{result.ml_bug_risk.rule_score}</p>
+                  <p>{result.ml_bug_risk.risk_score ?? "N/A"}</p>
                 </div>
               </div>
 
@@ -320,7 +594,7 @@ ${code}
                     {result.features.binary_search_pattern ? "Yes" : "No"}
                   </span>
                   <span>
-                    ML Prediction: {result.ml_bug_risk.ml_model_prediction}
+                    Security Model Prediction: {getSecurityPrediction()}
                   </span>
                 </div>
               </div>
@@ -340,19 +614,25 @@ ${code}
                     <h3>Retrieved Reference Knowledge (RAG)</h3>
                     <span className="rag-badge">Vector DB Grounded</span>
                   </div>
+
                   <div className="rag-cards">
                     {result.rag_context.map((item, index) => (
                       <div className="rag-card" key={index}>
                         <div className="rag-card-top">
                           <span className="rag-card-title">{item.title}</span>
-                          <span className="rag-card-category">{item.category}</span>
+                          <span className="rag-card-category">
+                            {item.category}
+                          </span>
                         </div>
+
                         <p className="rag-card-desc">
                           {item.pattern_description || item.rule}
                         </p>
+
                         {item.recommendation && (
                           <div className="rag-card-rec">
-                            <strong>Recommendation:</strong> {item.recommendation}
+                            <strong>Recommendation:</strong>{" "}
+                            {item.recommendation}
                           </div>
                         )}
                       </div>
@@ -364,10 +644,28 @@ ${code}
               <div className="section ai-review">
                 <h3>AI Code Review</h3>
 
-                {result.llm_review.enabled ? (
+                {result.llm_review.review && (
                   <pre>{result.llm_review.review}</pre>
-                ) : (
-                  <p>{result.llm_review.message}</p>
+                )}
+
+                {loading && result.llm_review.enabled && (
+                  <p className="small-text">Gemini is generating the review...</p>
+                )}
+
+                {!loading && result.llm_review.enabled && (
+                  <p className="small-text">
+                    Review completed
+                    {result.llm_review.model_used
+                      ? ` using ${result.llm_review.model_used}`
+                      : "."}
+                  </p>
+                )}
+
+                {!result.llm_review.enabled && (
+                  <p>
+                    {result.llm_review.message ||
+                      "AI review is currently unavailable."}
+                  </p>
                 )}
               </div>
             </>
