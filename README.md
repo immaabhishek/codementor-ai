@@ -1,12 +1,14 @@
 # CodeMentor AI
 
-An AI-assisted code review and analysis platform that combines static code analysis, machine-learning-based vulnerability classification, retrieval-augmented generation (RAG), and Gemini-powered code reviews.
+An AI-assisted code review and analysis platform that combines static code analysis, machine-learning-based vulnerability classification, retrieval-augmented generation (RAG), Gemini-powered reviews, and a local Model Context Protocol (MCP) server.
 
 > Built to explore how traditional program analysis and modern AI can work together to help developers understand code quality, complexity, security risks, and possible improvements.
 
 ## Overview
 
-CodeMentor AI accepts source code and a programming language, then returns a structured analysis through a FastAPI backend and React frontend. The analysis combines deterministic code features, a rule-based bug-risk assessment, a C-only vulnerability classifier, relevant knowledge-base retrieval, and an optional Gemini review.
+CodeMentor AI accepts source code and a programming language, then returns a structured analysis through a FastAPI backend and React frontend. The analysis combines Tree-sitter-derived code features, heuristic complexity estimates, a rule-based bug-risk assessment, a C-only Random Forest vulnerability classifier, knowledge-base retrieval, and an optional Gemini review.
+
+The project also exposes selected analysis capabilities through a standalone MCP server. MCP-compatible clients can use the server's tools to analyze code, estimate complexity, retrieve knowledge-base references, and request vulnerability or AI reviews.
 
 The project is currently developed and tested locally. Production deployment, Docker, and CI/CD are not part of the current setup.
 
@@ -14,6 +16,7 @@ The project is currently developed and tested locally. Production deployment, Do
 
 - **Code analysis API:** Submit code and a language through `POST /api/analyze`.
 - **Streaming code review:** `POST /api/analyze/stream` sends the initial analysis and then streams Gemini review tokens using Server-Sent Events (SSE).
+- **MCP server:** A standalone Python MCP server exposes five CodeMentor AI capabilities to MCP-compatible clients over STDIO.
 - **Code metrics and complexity hints:** Tree-sitter extracts structural features; the backend provides heuristic time-complexity guidance.
 - **Rule-based bug-risk assessment:** Checks a limited set of language-specific patterns and reports possible risks.
 - **ML vulnerability classification for C:** A Random Forest model uses 40 Tree-sitter-derived features for C code.
@@ -22,33 +25,41 @@ The project is currently developed and tested locally. Production deployment, Do
 - **Request protection:** Explicit CORS origins and per-IP rate limiting protect the analysis endpoints.
 - **Application logging:** Logs requests, response status, latency, and selected errors to the console and a rotating log file.
 - **React interface:** Displays analysis results, risk information, retrieved references, and progressive AI feedback.
+- **Automated tests:** The current backend suite contains 98 passing tests, including six MCP-specific tests.
 
 ## Architecture
 
 ```text
-React + Vite frontend
-        |
-        | HTTP / fetch + Server-Sent Events
-        v
-FastAPI backend
-        |
-        +----------------------+-----------------------+
-        |                      |                       |
-        v                      v                       v
-Feature and             C vulnerability          RAG retrieval
-complexity analysis     Random Forest            ChromaDB + lexical
-                        (C only)                 ranking
-        |                      |                       |
-        +----------------------+-----------------------+
-                               |
-                               v
-                      Gemini code review
-                           (optional)
-                               |
-                               v
-                      Structured response
-                      or streamed review
+                          React + Vite frontend
+                                   |
+                         HTTP / fetch + SSE
+                                   |
+                                   v
+                             FastAPI backend
+                                   |
+             +---------------------+---------------------+
+             |                     |                     |
+             v                     v                     v
+       Feature and           C vulnerability        RAG retrieval
+       complexity analysis   Random Forest          ChromaDB + lexical
+                             (C only)                ranking
+             |                     |                     |
+             +---------------------+---------------------+
+                                   |
+                                   v
+                         Optional Gemini review
+                                   |
+                                   v
+                          Structured analysis
+
+       MCP-compatible client -- STDIO --> MCP server
+                                          |
+                                          v
+                               Existing CodeMentor AI
+                                analysis and RAG logic
 ```
+
+The MCP server is a separate local entry point. It reuses existing CodeMentor AI functionality rather than implementing a second analysis engine. The FastAPI application and MCP server can be run independently in separate terminals.
 
 ## Tech stack
 
@@ -56,6 +67,7 @@ complexity analysis     Random Forest            ChromaDB + lexical
 |---|---|
 | Frontend | React, Vite, JavaScript, fetch API, Server-Sent Events |
 | Backend | Python, FastAPI, Pydantic, Uvicorn |
+| MCP | MCP Python SDK (`mcp[cli]`), STDIO transport |
 | Machine learning | scikit-learn, pandas, NumPy, joblib |
 | Code parsing | Tree-sitter C |
 | AI integration | Google Gemini API (`google-genai`) |
@@ -70,6 +82,7 @@ complexity analysis     Random Forest            ChromaDB + lexical
 codementor-ai/
 ├── backend/
 │   ├── main.py
+│   ├── mcp_server.py
 │   ├── rag_store.py
 │   ├── benchmark_rag.py
 │   ├── requirements.txt
@@ -94,6 +107,8 @@ codementor-ai/
 │   │   ├── experiment_feature_ablation.py
 │   │   └── artifacts/                # Local trained models; ignored by Git
 │   └── tests/
+│       ├── test_mcp_server.py
+│       └── ...
 └── frontend/
     ├── src/
     ├── package.json
@@ -116,7 +131,7 @@ git clone https://github.com/immaabhishek/codementor-ai.git
 cd codementor-ai
 ```
 
-### 2. Set up and start the backend
+### 2. Set up the backend
 
 From the repository root:
 
@@ -127,7 +142,7 @@ python -m venv venv
 python -m pip install -r requirements.txt
 ```
 
-For running the automated tests, install the development dependencies too:
+Install development dependencies for tests and the MCP command-line tools:
 
 ```powershell
 python -m pip install -r requirements-dev.txt
@@ -163,7 +178,41 @@ npm run dev
 
 Open the local URL printed by Vite (typically `http://localhost:5173`).
 
-### 4. Local CORS and rate-limit configuration
+### 4. Start the MCP server
+
+The MCP server runs separately from the FastAPI application and communicates with an MCP client over STDIO.
+
+Open another terminal, activate the backend virtual environment, and move into the backend directory:
+
+```powershell
+cd backend
+.\venv\Scripts\Activate.ps1
+mcp dev mcp_server.py
+```
+
+This starts the local MCP Inspector workflow so you can connect to the server and inspect or execute its tools.
+
+If the Inspector's automatic launch does not use the project's virtual environment, configure a STDIO connection manually:
+
+- **Transport:** STDIO
+- **Command:** the Python executable inside this project's `backend/venv` directory (`backend/venv/Scripts/python.exe` on Windows)
+- **Arguments:** the absolute path to `backend/mcp_server.py`
+
+Use the same virtual environment in which `requirements-dev.txt` was installed. The MCP server is currently configured for local use; it is not deployed as a hosted service.
+
+### MCP tools
+
+| Tool | Purpose |
+|---|---|
+| `analyze_code` | Runs the combined code analysis and returns features, complexity, rule-based risk, the C vulnerability result when supported, feedback, and retrieved RAG context. |
+| `detect_vulnerabilities` | Runs the Random Forest vulnerability classifier. The current classifier supports C code only. |
+| `get_time_complexity` | Returns a heuristic time-complexity estimate from extracted code features. |
+| `search_knowledge_base` | Searches the knowledge base and returns relevant documents. |
+| `generate_ai_review` | Uses the existing Gemini review function and returns retrieved reference documents. Gemini availability, quota, and network access are required for a generated review. |
+
+The tools expose the existing analysis and retrieval functionality. They do not make the heuristic complexity estimate or ML classifier definitive proof of code safety or vulnerability.
+
+### 5. Local CORS and rate-limit configuration
 
 By default, the backend allows these local frontend origins:
 
@@ -301,15 +350,15 @@ This is a small, hand-authored benchmark aligned to the current 20 documents. It
 
 ## Automated tests
 
-The backend test suite contains 92 tests covering request validation, analysis helpers, feature extraction, ML classification, RAG indexing and retrieval, API endpoints, streaming, CORS, and rate limiting.
+The backend test suite contains **98 tests** covering request validation, analysis helpers, feature extraction, ML classification, RAG indexing and retrieval, API endpoints, streaming, CORS, rate limiting, and MCP server tools.
 
-Run the suite from the repository root:
+Run the complete suite from the repository root:
 
 ```powershell
 python -m pytest .\backend\tests\ -v
 ```
 
-The latest local verification completed with **92 passed**. The run emitted three non-blocking deprecation warnings (one from the installed AnyIO pytest plugin and two related to FastAPI's startup event API).
+The latest local verification completed with **98 passed in 8.83 seconds**. The run emitted three non-blocking warnings: one from the installed AnyIO pytest plugin and two related to FastAPI's deprecated startup event API.
 
 ## Logging and operational safeguards
 
@@ -327,10 +376,11 @@ The in-memory rate limiter is not shared between multiple backend processes. Do 
 - The ML vulnerability classifier currently supports C only.
 - ML predictions and rule-based findings can be wrong; review results and test code independently.
 - The time-complexity result is a heuristic derived from structural patterns and may not reflect the true complexity of every program.
-- Gemini-powered review and embedding generation depend on a valid API key, quotas, network access, and provider availability.
+- Gemini-powered review and embedding generation depend on a valid API key, quotas, network access, and provider availability. Temporary provider errors can prevent an AI review from being generated.
 - RAG benchmark results cover 18 curated queries, not all possible code-review requests.
 - Cross-project ML evaluation is exploratory and based on only two previously studied projects.
 - Rate limiting is in-memory and intended for local/single-process use.
+- The MCP server currently uses local STDIO transport; it is not a hosted MCP service.
 - The project is a learning and portfolio project, not a certified security scanner.
 
 ## Future improvements
